@@ -38,6 +38,18 @@ function parseVotes(text = '') {
   };
 }
 
+function extractCountyName(text = '') {
+  const cleaned = clean(text);
+  if (!cleaned) return null;
+  if (/^[A-Za-z.'\-\s]+?\s+County$/i.test(cleaned) && !/\b(services|area|district|authority|library|college|water|fire|recreation|transportation)\b/i.test(cleaned)) {
+    return cleaned;
+  }
+  const embedded = cleaned.match(/\b([A-Za-z.'-]+(?:\s+[A-Za-z.'-]+){0,2}\s+County)\b/i);
+  if (!embedded) return null;
+  const candidate = clean(embedded[1]).replace(/^(?:North|South|East|West|Central|Multi-|Toledo)\s+/i, '');
+  return /\bCounty$/i.test(candidate) && candidate.split(/\s+/).length >= 2 ? candidate : null;
+}
+
 function splitJurisdiction(title, stateName) {
   const marker = `, ${stateName},`;
   const index = title.indexOf(marker);
@@ -46,16 +58,16 @@ function splitJurisdiction(title, stateName) {
   const lowerPrefix = prefix.toLowerCase();
   const lowerRest = rest.toLowerCase();
   let level = 'city';
-  if (lowerPrefix.includes('school') || lowerPrefix.includes('unified') || lowerPrefix.includes('public schools') || lowerPrefix.includes('community college')) level = 'school';
+  if (lowerPrefix.includes('school') || lowerPrefix.includes('unified') || lowerPrefix.includes('public schools') || lowerPrefix.includes('community college') || lowerPrefix.includes('junior college')) level = 'school';
   else if (lowerPrefix.includes('township')) level = 'township';
+  else if (lowerPrefix.includes('district') || lowerPrefix.includes('authority') || lowerPrefix.includes('library') || lowerPrefix.includes('services area')) level = 'district';
   else if (lowerPrefix.includes('county') || /^county\b/.test(lowerRest)) level = 'county';
-  else if (lowerPrefix.includes('district')) level = 'district';
   else if (lowerPrefix.includes('city') || lowerPrefix.includes('town') || lowerPrefix.includes('village') || lowerPrefix.includes('borough')) level = 'city';
   const countyMatch = title.match(/\(([^)]*County)\)/);
   const county = countyMatch
     ? clean(countyMatch[1])
-    : level === 'county' && lowerPrefix.includes('county')
-      ? prefix
+    : level === 'county'
+      ? extractCountyName(prefix)
       : null;
   return {
     jurisdiction: prefix,
@@ -125,9 +137,11 @@ function parseStatePage(html, stateName) {
           ? 'rejected'
           : '';
       const totalVotes = yes.votes + no.votes;
-      const id = createHash('sha1').update(`${state}|${title}`).digest('hex').slice(0, 12);
-      const jurisdiction = meta.level === 'county' && !meta.jurisdiction.toLowerCase().includes('county') && jurisdictionHeading.endsWith('County')
-        ? jurisdictionHeading
+      const headingCounty = jurisdictionHeading.endsWith('County') ? jurisdictionHeading : null;
+      const county = meta.county || headingCounty || extractCountyName(meta.jurisdiction);
+      const id = createHash('sha1').update(`${state}|${county || ''}|${title}`).digest('hex').slice(0, 12);
+      const jurisdiction = meta.level === 'county' && !meta.jurisdiction.toLowerCase().includes('county') && headingCounty
+        ? headingCounty
         : meta.jurisdiction;
       items.push({
         id,
@@ -136,9 +150,9 @@ function parseStatePage(html, stateName) {
         electionDate: sectionDate,
         jurisdiction,
         level: meta.level,
-        county: meta.county || (jurisdictionHeading.endsWith('County') ? jurisdictionHeading : null),
+        county,
         city: meta.city,
-        countyHeading: jurisdictionHeading.endsWith('County') ? jurisdictionHeading : null,
+        countyHeading: headingCounty,
         title,
         measure: (title.match(/\b(?:Measure|Question|Issue|Proposition|Prop\.?|Article|Amendment)\s+[A-Z0-9-]+/i) || [])[0] || '',
         type,
@@ -207,7 +221,15 @@ const pages = await mapLimit([...stateUrls.entries()], 4, async ([stateName, url
   }
 });
 
-const all = pages.flat().sort((a, b) => a.state.localeCompare(b.state) || a.jurisdiction.localeCompare(b.jurisdiction) || a.title.localeCompare(b.title));
+const seenIds = new Set();
+const all = pages
+  .flat()
+  .filter((item) => {
+    if (seenIds.has(item.id)) return false;
+    seenIds.add(item.id);
+    return true;
+  })
+  .sort((a, b) => a.state.localeCompare(b.state) || a.jurisdiction.localeCompare(b.jurisdiction) || a.title.localeCompare(b.title));
 const stateCount = new Set(all.map((item) => item.state)).size;
 const countyCount = new Set(all.filter((item) => item.county).map((item) => `${item.state}|${item.county}`)).size;
 const cityCount = new Set(all.filter((item) => item.city).map((item) => `${item.state}|${item.city}`)).size;

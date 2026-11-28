@@ -21,26 +21,26 @@ import {
   formatMargin,
   formatSignedPct,
   formatTimeET,
-  formatDateET,
   relativeTime,
   getStateStatus,
   sortRaces,
   partyMeta,
-  normalizeParty,
   maxAsOf,
 } from './data.js';
 import { icon } from './icons.js';
 import statePaths from './us-map.json';
-import countyPaths from './county-map.json';
-import localData from './local-issues.json';
 
 const app = document.querySelector('#app');
-const LOCAL_ITEMS = localData.items;
-const LOCAL_SUBJECTS = [...new Set(LOCAL_ITEMS.map((item) => item.subject).filter(Boolean))]
-  .sort((a, b) => a.localeCompare(b))
-  .slice(0, 24);
-const LOCAL_STATES = [...new Set(LOCAL_ITEMS.map((item) => item.state))]
-  .sort((a, b) => (STATE_NAMES[a] || a).localeCompare(STATE_NAMES[b] || b));
+let localData = { count: 0, stateCount: 0, countyCount: 0, cityCount: 0, items: [] };
+let LOCAL_ITEMS = [];
+let LOCAL_SUBJECTS = [];
+let LOCAL_STATES = [];
+let localReady = false;
+let localPromise = null;
+
+let countyPaths = null;
+let COUNTY_INDEX = null;
+let countyMapPromise = null;
 
 function normalizeCountyName(value) {
   return String(value || '')
@@ -51,10 +51,10 @@ function normalizeCountyName(value) {
     .trim();
 }
 
-function buildCountyIndex() {
+function buildCountyIndex(paths) {
   const byFips = new Map();
   const byName = new Map();
-  for (const [fips, geometry] of Object.entries(countyPaths)) {
+  for (const [fips, geometry] of Object.entries(paths)) {
     const record = { fips, ...geometry, items: [] };
     byFips.set(fips, record);
     byName.set(`${geometry.s}|${normalizeCountyName(geometry.n)}`, record);
@@ -67,7 +67,47 @@ function buildCountyIndex() {
   return { byFips, byName, withMeasures: [...byFips.values()].filter((record) => record.items.length) };
 }
 
-const COUNTY_INDEX = buildCountyIndex();
+function ensureLocalData() {
+  if (localReady) return Promise.resolve(localData);
+  if (!localPromise) {
+    localPromise = import('./local-issues.json').then((mod) => {
+      localData = mod.default || mod;
+      LOCAL_ITEMS = localData.items || [];
+      LOCAL_SUBJECTS = [...new Set(LOCAL_ITEMS.map((item) => item.subject).filter(Boolean))]
+        .sort((a, b) => a.localeCompare(b))
+        .slice(0, 24);
+      LOCAL_STATES = [...new Set(LOCAL_ITEMS.map((item) => item.state))]
+        .sort((a, b) => (STATE_NAMES[a] || a).localeCompare(STATE_NAMES[b] || b));
+      localReady = true;
+      if (countyPaths) COUNTY_INDEX = buildCountyIndex(countyPaths);
+      if (store.ready) render();
+      return localData;
+    }).catch((error) => {
+      localPromise = null;
+      throw error;
+    });
+  }
+  return localPromise;
+}
+
+function ensureCountyMap() {
+  if (COUNTY_INDEX) return Promise.resolve(COUNTY_INDEX);
+  if (!countyMapPromise) {
+    countyMapPromise = Promise.all([
+      import('./county-map.json'),
+      ensureLocalData().catch(() => null),
+    ]).then(([mod]) => {
+      countyPaths = mod.default || mod;
+      COUNTY_INDEX = buildCountyIndex(countyPaths);
+      if (store.ready) render();
+      return COUNTY_INDEX;
+    }).catch((error) => {
+      countyMapPromise = null;
+      throw error;
+    });
+  }
+  return countyMapPromise;
+}
 
 function countyDisplayName(record) {
   return record.items[0]?.county || record.n;
@@ -128,6 +168,10 @@ function boxString(box) {
 }
 
 function countyMap(state = 'all', { mini = false } = {}) {
+  if (!COUNTY_INDEX) {
+    ensureCountyMap();
+    return `<div class="chart-loading"><span></span><p>Loading county map…</p></div>`;
+  }
   const national = state === 'all';
   const records = national
     ? COUNTY_INDEX.withMeasures
@@ -211,6 +255,16 @@ function esc(value) {
     '"': '&quot;',
     "'": '&#39;',
   }[character]));
+}
+
+function safeHref(value) {
+  if (!value) return '';
+  try {
+    const parsed = new URL(String(value), window.location.origin);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.href : '';
+  } catch {
+    return '';
+  }
 }
 
 function routeFromHash() {
@@ -607,7 +661,11 @@ function overviewPage() {
   ${store.sourceReport.length ? `<section class="coverage-strip" aria-label="Live sources">
     <span class="coverage-label">${icon('activity', 15)} Live source merge</span>
     <div class="coverage-sources">
-      ${store.sourceReport.map((source) => `<a href="${esc(source.url || '#')}" target="_blank" rel="noreferrer"><strong>${esc(source.label)}</strong><span>${formatNumber(source.races)} race record${source.races === 1 ? '' : 's'} · ${source.states} state${source.states === 1 ? '' : 's'}</span></a>`).join('')}
+      ${store.sourceReport.map((source) => {
+        const href = safeHref(source.url);
+        const body = `<strong>${esc(source.label)}</strong><span>${formatNumber(source.races)} race record${source.races === 1 ? '' : 's'} · ${source.states} state${source.states === 1 ? '' : 's'}</span>`;
+        return href ? `<a href="${esc(href)}" target="_blank" rel="noreferrer">${body}</a>` : `<span>${body}</span>`;
+      }).join('')}
     </div>
     <span class="coverage-note">Each race uses its most complete live count</span>
   </section>` : ''}
@@ -668,7 +726,7 @@ function overviewPage() {
         <a class="text-link" href="#/compare">Full comparison ${icon('chevronRight', 14)}</a>
       </div>
       <div class="shift-list">
-        ${!store.priorReady ? '<div class="empty-inline">Loading the 2024 certified baseline…</div>' : shifts.length ? shifts.map(shiftMiniRow).join('') : '<div class="empty-inline">Comparisons unlock as both years report votes.</div>'}
+        ${!store.priorReady ? '<div class="empty-inline">Loading the 2024 certified baseline…</div>' : store.priorError ? '<div class="empty-inline">2024 certified baseline could not be loaded.</div>' : shifts.length ? shifts.map(shiftMiniRow).join('') : '<div class="empty-inline">Comparisons unlock as both years report votes.</div>'}
       </div>
     </section>
   </div>
@@ -811,6 +869,15 @@ function liveStateMap(office, interactive = false) {
 }
 
 function countyFocusMap(state, office, interactive = false) {
+  if (!COUNTY_INDEX) {
+    ensureCountyMap();
+    return mapFrame({
+      svg: `<div class="chart-loading"><span></span><p>Loading ${esc(STATE_NAMES[state] || state)} counties…</p></div>`,
+      state,
+      caption: '<span>Loading county geometry…</span><span>Local measures only</span>',
+      note: 'County shading reflects indexed local ballot measures, not federal county-level results.',
+    });
+  }
   const records = [...COUNTY_INDEX.byFips.values()].filter((record) => record.s === state);
   const withMeasures = records.filter((record) => record.items.length).length;
   const base = stateBox(state);
@@ -858,7 +925,9 @@ function compareMap(office, interactive = false) {
   }).join('');
   const note = !store.priorReady
     ? 'Loading the 2024 certified baseline…'
-    : 'Average two-party swing, weighted by 2024 votes. Redistricted House seats are excluded. 2026 counts are partial, so read this as directional.';
+    : store.priorError
+      ? 'The 2024 certified baseline did not answer. Refresh to try again.'
+      : 'Average two-party swing, weighted by 2024 votes. Redistricted House seats are excluded. 2026 counts are partial, so read this as directional.';
   const svg = `<svg class="us-map${zoomed ? ' map-zoomed' : ''}" viewBox="${boxString(mapBox)}" role="img" aria-label="2024 to 2026 swing by state">
     <g>${paths}</g>
     <g class="map-labels" aria-hidden="true">${labels}</g>
@@ -1034,7 +1103,6 @@ function raceRow(race, prior) {
   const compared = compareRace(race, findPriorRace(race, prior));
   const watched = Boolean(store.watch[raceKey(race)]);
   const party = partyMeta(race.leaderParty);
-  const marginTone = race.leaderParty === 'D' ? 'dem' : race.leaderParty === 'R' ? 'rep' : '';
   return `<div class="race-row" data-action="open-race" data-office="${race.office}" data-key="${esc(race.key)}" role="button" tabindex="0" aria-label="Open ${esc(race.label)}">
     <div class="race-cell race-name-cell">
       <span class="race-topline"><span class="office-kicker">${esc(race.shortLabel)}</span>${race.uncontested ? '<span class="tiny-pill">Uncontested</span>' : ''}</span>
@@ -1057,6 +1125,17 @@ function raceRow(race, prior) {
 }
 
 function localPage() {
+  if (!localReady) {
+    ensureLocalData();
+    return `<section class="page-head local-head">
+      <div>
+        <div class="eyebrow">Down the ballot · 2026</div>
+        <h1>Local ballot issues</h1>
+        <p>Loading local ballot measures and county map…</p>
+      </div>
+    </section>
+    <div class="card"><div class="chart-loading"><span></span><p>Loading local measures…</p></div></div>`;
+  }
   const stats = localStats();
   const filtered = filterLocal();
   const visible = filtered.slice(0, store.local.limit);
@@ -1228,8 +1307,9 @@ function comparePage() {
   const average = comparisons.length
     ? comparisons.reduce((sum, item) => sum + item.compared.swing, 0) / comparisons.length
     : null;
-  const biggestD = comparisons.filter((item) => item.compared.swing > 0)[0];
-  const biggestR = [...comparisons].reverse().find((item) => item.compared.swing < 0);
+  const biggestD = comparisons.find((item) => item.compared.swing > 0);
+  const biggestR = comparisons.find((item) => item.compared.swing < 0);
+  const rankedShifts = comparisons.filter((item) => item.race.total >= 1000);
   return `<section class="page-head compare-head">
     <div>
       <div class="eyebrow">The two-year swing · 2024 certified vs 2026 live</div>
@@ -1253,14 +1333,14 @@ function comparePage() {
       <div><span class="eyebrow">Swing map</span><h2>${esc(meta.label)}: 2024 → 2026</h2></div>
       <div class="scatter-legend"><span><i class="legend-dot d"></i>D leading</span><span><i class="legend-dot r"></i>R leading</span><span><i class="legend-dot o"></i>Other</span></div>
     </div>
-    ${!store.priorReady ? '<div class="chart-loading"><span></span><p>Loading 2024 certified results…</p></div>' : comparisons.length ? scatterChart(comparisons) : emptyState('No comparable races yet.', 'The chart fills in as 2026 votes are reported.')}
+    ${!store.priorReady ? '<div class="chart-loading"><span></span><p>Loading 2024 certified results…</p></div>' : store.priorError ? emptyState('2024 baseline unavailable.', 'The 2024 certified feed did not answer. Try refreshing.') : comparisons.length ? scatterChart(comparisons) : emptyState('No comparable races yet.', 'The chart fills in as 2026 votes are reported.')}
     <p class="chart-note">${icon('info', 14)} House comparisons carry a redistricting caveat in ${esc([...new Set(comparisons.filter((item) => item.compared.redistricted).map((item) => item.race.state))].join(', ') || 'several states')}. A redrawn district is not the same electorate as 2024.</p>
   </section>
 
   <section class="card shifts-card">
     <div class="card-head"><div><span class="eyebrow">Ranked</span><h2>Biggest ${esc(meta.label.toLowerCase())} shifts</h2></div><span class="card-note">Minimum 1,000 votes</span></div>
     <div class="shift-table">
-      ${comparisons.slice(0, 14).map(shiftRow).join('') || emptyState('Waiting for comparable results.', 'Counts are still arriving.')}
+      ${rankedShifts.slice(0, 14).map(shiftRow).join('') || emptyState('Waiting for comparable results.', store.priorError ? 'The 2024 certified baseline could not be loaded.' : 'Counts are still arriving.')}
     </div>
   </section>`;
 }
@@ -1345,6 +1425,10 @@ function watchRaceCard([key, meta]) {
 }
 
 function watchLocalCard([key, meta]) {
+  if (!localReady) {
+    ensureLocalData();
+    return `<div class="watch-card"><strong>${esc(meta.label)}</strong><p class="muted">Loading local measure…</p></div>`;
+  }
   const item = LOCAL_ITEMS.find((entry) => entry.id === meta.id);
   if (!item) {
     return `<div class="watch-card"><strong>${esc(meta.label)}</strong><p class="muted">This measure is no longer in the local index.</p><button class="text-link" data-action="remove-watch" data-watch-key="${esc(key)}">Remove</button></div>`;
@@ -1413,7 +1497,7 @@ function raceDrawer(office, key) {
       </div>
     </div>
     <div class="drawer-section compare-box">
-      <div class="section-label"><span>Since 2024</span><span>${compared ? 'Certified baseline' : store.priorReady ? 'Not comparable' : 'Loading baseline'}</span></div>
+      <div class="section-label"><span>Since 2024</span><span>${compared ? 'Certified baseline' : store.priorError ? 'Baseline unavailable' : store.priorReady ? 'Not comparable' : 'Loading baseline'}</span></div>
       ${compared ? `<div class="compare-values">
           <div><span>2024</span><strong class="${compared.before >= 0 ? 'dem' : 'rep'}">${marginLabel(compared.before)}</strong></div>
           <div class="compare-arrow">${icon('chevronRight', 16)}</div>
@@ -1422,21 +1506,28 @@ function raceDrawer(office, key) {
         </div>
         <div class="dual-bar"><span class="prior" style="width:${Math.min(100, Math.abs(compared.before)) / 2}%"></span><span class="current" style="width:${Math.min(100, Math.abs(compared.current)) / 2}%"></span></div>
         ${compared.redistricted ? `<p class="caveat">${icon('info', 14)} This House district was redrawn for 2026. The 2024 comparison is directional, not a like-for-like electorate.</p>` : ''}`
-        : `<p class="muted">${store.priorReady ? 'Both years need vote counts before a swing can be calculated.' : 'Fetching the 2024 certified results…'}</p>`}
+        : `<p class="muted">${store.priorError ? 'The 2024 certified baseline could not be loaded.' : store.priorReady ? 'Both years need vote counts before a swing can be calculated.' : 'Fetching the 2024 certified results…'}</p>`}
     </div>
     <div class="drawer-source source-ledger">
       <div class="source-ledger-head"><span>Sources</span><span>${race.sources?.length || 0} live check${(race.sources?.length || 0) === 1 ? '' : 's'}</span></div>
       <div class="source-ledger-list">
-        ${(race.sources || []).map((source) => `<div class="source-ledger-row">
-          <span class="source-ledger-name">${source.url ? `<a href="${esc(source.url)}" target="_blank" rel="noreferrer">${esc(source.label)} ${icon('external', 12)}</a>` : esc(source.label)}<small>${esc(source.name || '')}</small></span>
+        ${(race.sources || []).map((source) => {
+          const href = safeHref(source.url);
+          return `<div class="source-ledger-row">
+          <span class="source-ledger-name">${href ? `<a href="${esc(href)}" target="_blank" rel="noreferrer">${esc(source.label)} ${icon('external', 12)}</a>` : esc(source.label)}<small>${esc(source.name || '')}</small></span>
           <span class="source-ledger-value">${formatNumber(source.total)} votes${source.reporting == null ? '' : ` · ${formatPct(source.reporting, 1)} in`}${source.updatedAt ? ` · ${relativeTime(source.updatedAt)}` : ''}</span>
-        </div>`).join('')}
+        </div>`;
+        }).join('')}
       </div>
     </div>
   </div>`;
 }
 
 function localDrawer(id) {
+  if (!localReady) {
+    ensureLocalData();
+    return `<div class="drawer-inner"><div class="chart-loading"><span></span><p>Loading local measure…</p></div></div>`;
+  }
   const item = LOCAL_ITEMS.find((entry) => entry.id === id);
   if (!item) return `<div class="drawer-inner">${emptyState('Measure not found.', 'Try another local measure.')}</div>`;
   const watched = Boolean(store.watch[localKey(item)]);
@@ -1444,6 +1535,7 @@ function localDrawer(id) {
   const yesPct = hasVotes ? item.yesPct ?? ((item.yesVotes / item.totalVotes) * 100) : 0;
   const noPct = hasVotes ? item.noPct ?? ((item.noVotes / item.totalVotes) * 100) : 0;
   const status = yesNoClass(item);
+  const sourceHref = safeHref(item.sourceUrl);
   return `<div class="drawer-inner">
     <div class="drawer-eyebrow"><span class="office-kicker">${esc(LEVEL_LABELS[item.level] || item.level)} · ${esc(item.stateName)}</span><span class="status-pill ${status}">${esc(localStatus(item))}</span></div>
     <h2>${esc(item.title)}</h2>
@@ -1467,11 +1559,15 @@ function localDrawer(id) {
         <div><span>Total votes</span><strong>${hasVotes ? formatNumber(item.totalVotes) : '—'}</strong></div>
       </div>
     </div>
-    ${item.sourceUrl ? `<div class="drawer-source"><span>Source: Ballotpedia local ballot measure coverage</span><a href="${esc(item.sourceUrl)}" target="_blank" rel="noreferrer">Measure page ${icon('external', 13)}</a></div>` : ''}
+    ${sourceHref ? `<div class="drawer-source"><span>Source: Ballotpedia local ballot measure coverage</span><a href="${esc(sourceHref)}" target="_blank" rel="noreferrer">Measure page ${icon('external', 13)}</a></div>` : ''}
   </div>`;
 }
 
 function countyDrawer(state, fips) {
+  if (!COUNTY_INDEX) {
+    ensureCountyMap();
+    return `<div class="drawer-inner"><div class="chart-loading"><span></span><p>Loading county details…</p></div></div>`;
+  }
   const record = COUNTY_INDEX.byFips.get(fips);
   if (!record) return `<div class="drawer-inner">${emptyState('County not found.', 'Try another county on the map.')}</div>`;
   const items = record.items;
@@ -1502,7 +1598,9 @@ function stateDrawer(state) {
   const name = STATE_NAMES[state] || state;
   const races = currentRaces().filter((race) => race.state === state);
   const localItems = LOCAL_ITEMS.filter((item) => item.state === state);
-  const countyCount = [...COUNTY_INDEX.byFips.values()].filter((record) => record.s === state && record.items.length).length;
+  const countyCount = COUNTY_INDEX
+    ? [...COUNTY_INDEX.byFips.values()].filter((record) => record.s === state && record.items.length).length
+    : new Set(localItems.map((item) => item.county).filter(Boolean)).size;
   if (!races.length && !localItems.length) return `<div class="drawer-inner">${emptyState(`${name} is not in the available feeds yet.`, 'This state may publish through a different official feed.')}</div>`;
   return `<div class="drawer-inner">
     <div class="drawer-eyebrow"><span class="office-kicker">State snapshot</span><span class="status-pill counted">${races.length} races</span></div>
@@ -1535,12 +1633,15 @@ async function loadLive({ initial = false, force = false } = {}) {
   const errors = {};
   results.forEach((result, index) => {
     const office = OFFICE_ORDER[index];
-    const sources = [];
-    if (result.status === 'fulfilled') sources.push(result.value);
-    if (push?.[office]) sources.push(push[office]);
+    const freshSources = [];
+    if (result.status === 'fulfilled') freshSources.push(result.value);
+    if (push?.[office] && push[office].raceCount > 0) freshSources.push(push[office]);
+    if (!freshSources.length) {
+      errors[office] = result.reason?.message || 'Feed unavailable';
+    }
+    const sources = [...freshSources];
     if (previous[office]) sources.push(previous[office]);
     if (sources.length) next[office] = mergeOfficeFeeds(office, 2026, sources);
-    else errors[office] = result.reason?.message || 'Feed unavailable';
   });
   if (push?.error) errors.pushbuild = push.error.message || 'Supplemental feed unavailable';
   else if ((push?.coverage?.states || 0) === 0) errors.pushbuild = 'Supplemental feed unavailable';
@@ -1563,21 +1664,24 @@ async function loadLive({ initial = false, force = false } = {}) {
 function sourceReport(feeds) {
   const sources = new Map();
   for (const office of OFFICE_ORDER) {
-    for (const source of feeds[office]?.sources || []) {
-      const entry = sources.get(source.id) || {
-        id: source.id,
-        label: source.label,
-        name: source.name,
-        url: source.url,
-        races: 0,
-        states: 0,
-      };
-      entry.races += source.races;
-      entry.states = Math.max(entry.states, source.states || 0);
-      sources.set(source.id, entry);
+    for (const race of feeds[office]?.races || []) {
+      for (const source of race.sources || []) {
+        if (!source.id) continue;
+        const entry = sources.get(source.id) || {
+          id: source.id,
+          label: source.label,
+          name: source.name,
+          url: source.url,
+          races: 0,
+          states: new Set(),
+        };
+        entry.races += 1;
+        entry.states.add(race.state);
+        sources.set(source.id, entry);
+      }
     }
   }
-  return [...sources.values()];
+  return [...sources.values()].map((entry) => ({ ...entry, states: entry.states.size }));
 }
 
 async function loadPrior() {
@@ -1602,7 +1706,7 @@ function seedEvents(feeds) {
       type: 'info',
       icon: 'activity',
       title: 'Results desk connected',
-      detail: `${races.length} races across ${new Set(races.map((race) => race.state)).size} states, including ${LOCAL_ITEMS.length} local measures.`,
+      detail: `${races.length} races across ${new Set(races.map((race) => race.state)).size} states${LOCAL_ITEMS.length ? `, including ${LOCAL_ITEMS.length} local measures` : ''}.`,
     },
     ...(asOf ? [{
       time: asOf,
@@ -1670,17 +1774,6 @@ function startTimers() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && Date.now() > store.nextRefreshAt && !store.refreshing) loadLive();
   });
-}
-
-function navigate(route) {
-  if (store.route === route) {
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-    return;
-  }
-  store.route = route;
-  store.drawer = null;
-  window.scrollTo({ top: 0, behavior: 'smooth' });
-  render();
 }
 
 function handleClick(event) {
@@ -2042,6 +2135,7 @@ async function boot() {
     render();
   });
   renderBoot();
+  ensureLocalData().catch(() => {});
   const ok = await loadLive({ initial: true });
   if (!ok || !store.ready) {
     renderFatal();
